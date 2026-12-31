@@ -1,0 +1,6 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- a lens: solid on the left (what you see), sliced on the right (what you don't) -->
+    <path android:fillColor="#F2F0EA" android:pathData="M51,32 A22,22 0 0 0 51,76 Z" />
+    <path android:fillColor="#FFB000" android:pathData="M57,32.2 A22,22 0 0 1 67,36 L57,36 Z M57,41 L72,41 A22,22 0 0 1 74.6,46 L57,46 Z M57,51 L76,51 A22,22 0 0 1 76,57 L57,57 Z M57,62 L74.6,62 A22,22 0 0 1 72,67 L57,67 Z M57,72 L67,72 A22,22 0 0 1 57,75.8 Z" />
+</vector>

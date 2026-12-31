@@ -1,0 +1,8 @@
+#version 300 es
+// One oversized triangle; uv (0,0) is the bottom-left of the upright picture.
+out vec2 uv;
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    uv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
