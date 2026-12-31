@@ -24,6 +24,8 @@ class Renderer(private val assets: AssetManager, private val listener: Listener)
     interface Listener {
         fun onPulse(bpm: Int, trace: FloatArray)
         fun onStacked(frames: Int)
+        /** 48 brightness bins from dark to bright, and the share of the picture that is blown out. */
+        fun onLight(bins: FloatArray, blown: Float)
         fun onRenderError(message: String)
     }
 
@@ -33,6 +35,9 @@ class Renderer(private val assets: AssetManager, private val listener: Listener)
     @Volatile var strength = 0.5f
     /** 0 shows only the processed picture, 1 only the plain one. */
     @Volatile var split = 0f
+
+    @Volatile var look = Look.NATURAL
+    @Volatile var peaking = false
 
     private lateinit var egl: Egl
     private val programs = HashMap<String, Program>()
@@ -47,7 +52,7 @@ class Renderer(private val assets: AssetManager, private val listener: Listener)
     private var bufW = 0; private var bufH = 0
     private var sensorSideways = true
     private var rotation = 0
-    private var mode = Mode.PULSE
+    private var mode = Mode.PHOTO
     private var dead = false
 
     private var frame: Tex? = null
@@ -192,6 +197,11 @@ class Renderer(private val assets: AssetManager, private val listener: Listener)
     private fun process(f: Tex, r: Tex, dt: Float, now: Double) {
         val k = strength
         when (mode) {
+            Mode.PHOTO -> {
+                p("viewfinder").tex("frame", f).f("px", 1f / f.w, 1f / f.h).v4("lookA", look.a).f("mono", if (look.mono) 1f else 0f)
+                    .f("peak", if (peaking && recorder == null) 1f else 0f).f("zebra", if (recorder == null) 1f else 0f).into(r)
+                if (n % 6 == 0) meterLight(f)
+            }
             Mode.PULSE -> {
                 val d2 = shrink(f)
                 val band = band("a", d2, 3f, 0.7f, dt)
@@ -280,6 +290,19 @@ class Renderer(private val assets: AssetManager, private val listener: Listener)
         for (i in 0 until w * h) for (j in 0..2) c[j] += v[i * 4 + j] / (w * h).toDouble()
         pulse.add(now, c[0], c[1], c[2])
         if (n % 3 == 0) listener.onPulse(pulse.bpm, pulse.trace)
+    }
+
+    private fun meterLight(f: Tex) {
+        val s = tex("sample", 64, 64, GL_RGBA16F)
+        p("copy").tex("src", f).into(s)
+        val v = readFloats(s, 0, 0, 64, 64)
+        val bins = FloatArray(48); var blown = 0
+        for (i in 0 until 64 * 64) {
+            val r = v[i * 4]; val g = v[i * 4 + 1]; val b = v[i * 4 + 2]
+            bins[((r * .25f + g * .65f + b * .1f) * 47.99f).toInt().coerceIn(0, 47)]++
+            if (maxOf(r, g, b) > .985f) blown++
+        }
+        listener.onLight(bins, blown / 4096f)
     }
 
     private fun readFloats(t: Tex, x: Int, y: Int, w: Int, h: Int): FloatArray {

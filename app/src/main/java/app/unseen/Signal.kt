@@ -55,7 +55,8 @@ class PulseEstimator {
         val scale = (sd(x) * 2.5).coerceAtLeast(1e-9)
         val shown = minOf(n, (5 * RATE).toInt())
         trace = FloatArray(shown) { (x[n - shown + it] / scale).coerceIn(-1.0, 1.0).toFloat() }
-        if (span < 6.0) { bpm = 0; return }
+        // No reading without enough frames, or when the change is too faint to be blood or too strong to be anything but movement.
+        if (span < 6.0 || s.size / span < 12 || sd(x) !in 1.5e-4..0.05) { bpm = 0; return }
 
         val power = DoubleArray(HI - LO + 1) { k ->
             val w = 2 * PI * (LO + k) / 60.0 / RATE
