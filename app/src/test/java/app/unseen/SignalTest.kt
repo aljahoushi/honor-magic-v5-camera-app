@@ -30,6 +30,13 @@ class SignalTest {
         assertTrue("$wrong/100", wrong <= 5)
     }
 
+    @Test fun staysSilentOnAStillOrSlowPicture() {
+        val still = PulseEstimator(); val slow = PulseEstimator()
+        for (i in 0 until 360) still.add(i / 30.0, .5 + 1e-6 * sin(i / 5.0), .5, .4)
+        for (i in 0 until 60) slow.add(i / 5.0, .6 + .004 * sin(i * 1.5), .45, .4)
+        assertEquals(0, still.bpm); assertEquals(0, slow.bpm)
+    }
+
     @Test fun findsPulseThroughFingertip() {
         val rnd = Random(3); val e = PulseEstimator()
         for (i in 0 until 360) { val t = i / 30.0

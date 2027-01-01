@@ -16,8 +16,8 @@ android {
         applicationId = "app.unseen"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "2.1"
     }
     // Keep this key so later versions install over this one. It lives outside git; see README.
     if (signing.isNotEmpty()) signingConfigs {

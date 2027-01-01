@@ -67,12 +67,15 @@ class Tex(val w: Int, val h: Int, format: Int, linear: Boolean) {
         glBindTexture(GL_TEXTURE_2D, id)
         glTexStorage2D(GL_TEXTURE_2D, 1, format, w, h)
         smooth(GL_TEXTURE_2D, linear)
-        glGenFramebuffers(1, t, 0); fbo = t[0]
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo)
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id, 0)
-        val s = glCheckFramebufferStatus(GL_FRAMEBUFFER)
-        check(s == GL_FRAMEBUFFER_COMPLETE) { "This phone's GPU can't draw to format 0x${format.toString(16)}" }
-        glClearColor(0f, 0f, 0f, 0f); glClear(GL_COLOR_BUFFER_BIT)
+        if (format == GL_R16UI) fbo = 0 // sensor data is only ever read; a colour clear on whole numbers is undefined
+        else {
+            glGenFramebuffers(1, t, 0); fbo = t[0]
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo)
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id, 0)
+            val s = glCheckFramebufferStatus(GL_FRAMEBUFFER)
+            check(s == GL_FRAMEBUFFER_COMPLETE) { "This phone's GPU can't draw to format 0x${format.toString(16)}" }
+            glClearColor(0f, 0f, 0f, 0f); glClear(GL_COLOR_BUFFER_BIT)
+        }
     }
     fun free() { glDeleteTextures(1, intArrayOf(id), 0); glDeleteFramebuffers(1, intArrayOf(fbo), 0) }
 
@@ -119,7 +122,7 @@ class History(val w: Int, val h: Int) {
     companion object { const val DEPTH = 90 }
 }
 
-class Program(assets: AssetManager, name: String) {
+class Program(assets: AssetManager, private val name: String) {
     private val id = glCreateProgram()
     private val slots = HashMap<String, Int>()
     private var unit = 0
@@ -127,7 +130,8 @@ class Program(assets: AssetManager, name: String) {
     init {
         fun compile(type: Int, file: String) {
             val s = glCreateShader(type)
-            glShaderSource(s, assets.open("shaders/$file").bufferedReader().use { it.readText() })
+            fun text(f: String) = assets.open("shaders/$f").bufferedReader().use { it.readText() }
+            glShaderSource(s, text(file).let { t -> if ("//#include look" in t) t.replace("//#include look", text("look.glsl")) else t })
             glCompileShader(s)
             val ok = IntArray(1); glGetShaderiv(s, GL_COMPILE_STATUS, ok, 0)
             check(ok[0] == GL_TRUE) { "$file: ${glGetShaderInfoLog(s)}" }
@@ -147,6 +151,9 @@ class Program(assets: AssetManager, name: String) {
     }
     fun f(n: String, v: Float): Program { glUniform1f(at(n), v); return this }
     fun f(n: String, x: Float, y: Float): Program { glUniform2f(at(n), x, y); return this }
+    fun i(n: String, v: Int): Program { glUniform1i(at(n), v); return this }
+    fun i4(n: String, v: IntArray): Program { glUniform4iv(at(n), 1, v, 0); return this }
+    fun v4(n: String, v: FloatArray): Program { glUniform4fv(at(n), 1, v, 0); return this }
     fun v3(n: String, v: FloatArray): Program { glUniform3fv(at(n), 1, v, 0); return this }
     fun m2(n: String, v: FloatArray): Program { glUniformMatrix2fv(at(n), 1, false, v, 0); return this }
     fun m3(n: String, v: FloatArray): Program { glUniformMatrix3fv(at(n), 1, false, v, 0); return this }
@@ -155,6 +162,13 @@ class Program(assets: AssetManager, name: String) {
     fun into(fbo: Int, w: Int, h: Int) {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo)
         glViewport(0, 0, w, h)
+        if (strict) glGetError().let { check(it == 0) { "before $name: 0x${it.toString(16)}" } }
         glDrawArrays(GL_TRIANGLES, 0, 3)
+        if (strict) glGetError().let { check(it == 0) { "$name: 0x${it.toString(16)}" } }
+    }
+
+    companion object {
+        /** Checks every step, which stalls the GPU; for tests only. */
+        var strict = false
     }
 }
