@@ -3,6 +3,8 @@ package app.unseen
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -18,8 +20,10 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
@@ -32,6 +36,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -66,10 +71,15 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
     private lateinit var lab: TextView
     private lateinit var shape: TextView
     private lateinit var size: TextView
+    private lateinit var snap: TextView
+    private var toSnap = false
     private lateinit var dialRow: LinearLayout
     private lateinit var dialScroll: HorizontalScrollView
     private lateinit var lookRow: LinearLayout
     private lateinit var shutter: Shutter
+    private lateinit var last: ImageView
+    private var lastUri: Uri? = null
+    private var developing = 0
     private lateinit var compare: TextView
     private lateinit var record: TextView
     private lateinit var flip: TextView
@@ -92,12 +102,14 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
     private var rawOn = false
     private var video: Saver.Video? = null
     private var asked = false
+    private var askedSound = false
     private var visible = false
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        overLock(intent)
         window.setDecorFitsSystemWindows(false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val prefs = getPreferences(MODE_PRIVATE)
@@ -148,9 +160,12 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
             override fun surfaceDestroyed(h: SurfaceHolder) = renderer.windowGone()
         })
         glass = Overlay(this).apply {
-            contentDescription = "Live picture. Tap to measure the light again."
+            contentDescription = "Live picture. Tap to focus and measure the light."
             onSplit = { renderer.split = it }
-            onTap = { performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); renderer.restart(); rig.remeter() }
+            onTap = { u, v ->
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                if (mode == Mode.PHOTO) rig.focusAt(u, v, this@MainActivity.display?.rotation ?: 0) else { renderer.restart(); rig.remeter() }
+            }
             onZoom = { rig.zoomBy(it) }
         }
         lensRow = row(6)
@@ -169,13 +184,17 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
             val f = Frame.entries[(glass.frame.ordinal + 1) % Frame.entries.size]
             glass.frame = f; it.text = f.label; lit(it, f != Frame.FULL)
         }.apply { contentDescription = "Picture shape" }
+        snap = pill("Snap") {
+            toSnap = !toSnap; lit(it, toSnap)
+            if (toSnap) { glass.frame = Frame.WIDE; shape.text = Frame.WIDE.label; lit(shape, true); say("Each photo or video now opens in Snapchat, ready to send.") }
+        }.apply { contentDescription = "Send to Snapchat"; visibility = if (hasSnapchat()) View.VISIBLE else View.GONE }
         size = pill("12 MP") { fine = !fine; it.text = if (fine) "50 MP" else "12 MP"; lit(it, fine) }
         compare = pill("Compare") { glass.compare = !glass.compare; lit(it, glass.compare) }
         val limits = pill("Limits") { showLimits() }
         val bar = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             setPadding(dp(12), dp(6), dp(12), dp(6)); clipToPadding = false
-            addView(row(8, lab, shape, size, raw, light, compare, limits))
+            addView(row(8, lab, snap, shape, size, raw, light, compare, limits))
         }
 
         tip = TextView(this).apply { textSize = 14f; setTextColor(DIM); setPadding(dp(16), dp(8), dp(16), 0); minLines = 2 }
@@ -219,11 +238,21 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
         modeScroll.addOnLayoutChangeListener { _, l, _, r, _, ol, _, or, _ -> if (r - l != or - ol) modeScroll.post { showMode() } }
 
         flip = pill("Flip") { flipCamera() }
-        record = pill("Record") { if (video == null) startVideo() else stopVideo() }
+        record = pill("Record") { if (video == null) askVideo() else stopVideo() }
+        last = ImageView(this).apply {
+            contentDescription = "Last photo"; scaleType = ImageView.ScaleType.CENTER_CROP; visibility = View.INVISIBLE
+            clipToOutline = true; background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(RAISED) }
+            setOnClickListener { openLast() }
+        }
         shutter = Shutter(this).apply { setOnClickListener { shoot() } }
         val shoot = LinearLayout(this).apply {
             gravity = Gravity.CENTER; setPadding(dp(16), dp(6), dp(16), dp(10))
-            addView(FrameLayout(context).apply { addView(flip, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER)) }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(FrameLayout(context).apply { 
+                addView(LinearLayout(context).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(last, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(6) })
+                    flip.setPadding(dp(8), 0, dp(8), 0); addView(flip)
+                }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER)) }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(shutter, LinearLayout.LayoutParams(dp(68), dp(68)))
             addView(FrameLayout(context).apply { addView(record, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER)) }, LinearLayout.LayoutParams(0, -2, 1f))
         }
@@ -349,22 +378,58 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
             if (l != lens) v.background.mutate().alpha = 190
             lensRow.addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
         }
+        if (frontAt >= 0 && rig.front.size > 1) rig.front.forEachIndexed { i, f ->
+            lensRow.addView(pill("Selfie ${i + 1}") {
+                frontAt = i; lens = f; getPreferences(MODE_PRIVATE).edit().putInt(foldKey(), i).apply(); showLenses(); startCamera()
+            }.also { lit(it, i == frontAt) }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }
         val id = lens?.id ?: return
         light.visibility = if (rig.hasTorch(id)) View.VISIBLE else View.GONE
         raw.visibility = if (mode == Mode.PHOTO && rig.canRaw(lens!!)) View.VISIBLE else View.GONE
         flip.visibility = if (rig.front.isNotEmpty() && rig.back.isNotEmpty()) View.VISIBLE else View.INVISIBLE
     }
 
+    private fun foldKey() = if (resources.configuration.smallestScreenWidthDp >= 600) "selfieOpen" else "selfieClosed"
+
+    private fun showLast(u: Uri, thumb: Bitmap?) { lastUri = u; if (thumb != null) { last.setImageBitmap(thumb); last.visibility = View.VISIBLE } }
+
+    private fun hasSnapchat() = try { packageManager.getPackageInfo(SNAPCHAT, 0); true } catch (_: PackageManager.NameNotFoundException) { false }
+
+    /** Hands the finished file over; Snapchat itself decides what to offer next. */
+    private fun sendToSnap(u: Uri) {
+        if (!visible) return
+        val i = Intent(Intent.ACTION_SEND).setType(contentResolver.getType(u)).putExtra(Intent.EXTRA_STREAM, u)
+            .setPackage(SNAPCHAT).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        i.clipData = ClipData.newRawUri(null, u)
+        // Without the exact screen, Snapchat may just open its own camera and drop the file.
+        packageManager.queryIntentActivities(i, 0).firstOrNull()?.activityInfo?.let { i.setClassName(it.packageName, it.name) }
+        try { startActivity(i) } catch (_: ActivityNotFoundException) { say("Snapchat didn't accept this. Share it from the gallery instead.") }
+    }
+
+    private fun openLast() {
+        val u = lastUri ?: return
+        fun go() = try { startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(u, contentResolver.getType(u)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+            catch (_: ActivityNotFoundException) { say("No gallery app can open this.") }
+        val lock = getSystemService(KeyguardManager::class.java)
+        if (!lock.isKeyguardLocked) { go(); return }
+        lock.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() { override fun onDismissSucceeded() { go() } })
+    }
+
+    /** Opened from the lock screen it runs on top of it; otherwise locking the phone hides it as usual. */
+    private fun overLock(i: Intent?) = setShowWhenLocked(i?.action == MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE)
+
+    override fun onNewIntent(i: Intent) { super.onNewIntent(i); setIntent(i); overLock(i) }
+
     private fun flipCamera() {
-        // A foldable has a selfie camera on each screen, so Flip walks through all of them.
-        frontAt = if (frontAt + 1 < rig.front.size) frontAt + 1 else -1
+        // Which of them faces you depends on whether the phone is open, so the choice is remembered for each.
+        frontAt = if (frontAt >= 0) -1 else getPreferences(MODE_PRIVATE).getInt(foldKey(), 0).coerceIn(0, rig.front.size - 1)
         lens = if (frontAt >= 0) rig.front[frontAt] else rig.back.minBy { kotlin.math.abs(it.factor - 1) }
         torchOn = false; lit(light, false); rig.torch(false)
         startCamera()
     }
 
     private fun showLimits() = disk.execute {
-        val text = try { hardwareReport(rig) } catch (e: Exception) { "Couldn't read the cameras: ${e.message}" }
+        val text = try { hardwareReport(rig).replaceFirst("\nLast shot:", "\nDeveloping took ${darkroom.lastTime} ms\nLast shot:") } catch (e: Exception) { "Couldn't read the cameras: ${e.message}" }
         runOnUiThread { if (!isFinishing) showReport(text) }
     }
 
@@ -399,6 +464,7 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
     }
 
     override fun onRequestPermissionsResult(code: Int, p: Array<String>, r: IntArray) {
+        if (code == 2) { if (r.firstOrNull() != PackageManager.PERMISSION_GRANTED) say("Recording without sound."); startVideo(); return }
         if (r.firstOrNull() == PackageManager.PERMISSION_GRANTED) startCamera()
         else AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Unseen needs the camera")
@@ -427,9 +493,9 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
 
     // ---- saving ----
 
-    private fun save(what: String, block: () -> Unit) = disk.execute {
+    private fun save(what: String?, block: () -> Unit) = disk.execute {
         val m = try { block(); what } catch (e: Exception) { Log.e("Unseen", "save", e); "Not saved: ${e.message}" }
-        runOnUiThread { Toast.makeText(this, m, Toast.LENGTH_SHORT).show() }
+        if (m != null) runOnUiThread { Toast.makeText(this, m, Toast.LENGTH_SHORT).show() }
     }
 
     private fun shoot() {
@@ -449,11 +515,17 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
         fun fail(m: String) { free(); runOnUiThread { say(m) } }
         val order = Order(turned(l.id), shake < .012f, blown, look, glass.frame, fine, rawOn)
         rig.shoot(order, { shot ->
-            runOnUiThread { glass.note = "Developing" }
-            darkroom.develop(shot) { r ->
+            runOnUiThread { developing++; glass.note = "Developing" }
+            // The shutter comes back as soon as the frames are loaded; developing carries on behind it.
+            darkroom.develop(shot, { free("Developing") }) { r ->
                 val p = r.getOrNull()
+                runOnUiThread { developing--; if (developing == 0 && shutter.isEnabled) glass.note = "" }
                 if (p == null) fail("Couldn't develop this shot: ${r.exceptionOrNull()?.message}")
-                else { free(); save("Photo saved, ${p.frames} frames merged") { saver.print(p, shot); p.bitmap.recycle() } }
+                else {
+                    val t = Bitmap.createScaledBitmap(p.bitmap, 160, 160 * p.bitmap.height / p.bitmap.width, true)
+                    val thumb = Bitmap.createBitmap(t, 0, 0, t.width, t.height, android.graphics.Matrix().apply { postRotate(shot.degrees.toFloat()) }, true)
+                    save(null) { val u = saver.print(p, shot); p.bitmap.recycle(); runOnUiThread { showLast(u, thumb); if (toSnap) sendToSnap(u) } }
+                }
             }
         }, { bytes -> free(); save("Saved Honor's own version: RAW is blocked on this lens") { saver.jpeg(bytes) } }, ::fail)
     }
@@ -487,9 +559,16 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
 
     override fun onAccuracyChanged(s: Sensor?, a: Int) = Unit
 
+    private fun askVideo() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED || askedSound) startVideo()
+        else { askedSound = true; requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2) }
+    }
+
     private fun startVideo() {
         val tall = (display?.rotation ?: 0) % 2 == 0
-        val v = try { saver.Video(if (tall) 1080 else 1440, if (tall) 1440 else 1080, mode) }
+        val sound = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        fun at(long: Int, short: Int) = saver.Video(if (tall) short else long, if (tall) long else short, mode, sound)
+        val v = try { try { at(1920, 1440) } catch (e: Exception) { Log.w("Unseen", "large video refused", e); at(1440, 1080) } }
         catch (e: Exception) { Log.e("Unseen", "video", e); return say("Couldn't start recording: ${e.message}") }
         video = v
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
@@ -502,7 +581,7 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
         video = null
         record.text = "Record"; lit(record, false)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-        renderer.record(null) { save("Video saved") { if (!v.finish()) error("nothing was recorded") } }
+        renderer.record(null) { save("Video saved") { if (!v.finish()) error("nothing was recorded"); runOnUiThread { showLast(v.uri, null); if (toSnap) sendToSnap(v.uri) } } }
     }
 
     override fun onKeyDown(code: Int, e: KeyEvent): Boolean {
@@ -519,6 +598,7 @@ class MainActivity : Activity(), Renderer.Listener, SensorEventListener {
     override fun onRenderError(message: String) { Log.e("Unseen", message); runOnUiThread { say("Picture engine stopped: $message") } }
 
     private companion object {
+        const val SNAPCHAT = "com.snapchat.android"
         val WHITES = listOf(
             CameraMetadata.CONTROL_AWB_MODE_AUTO to "auto", CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT to "bulb",
             CameraMetadata.CONTROL_AWB_MODE_WARM_FLUORESCENT to "warm", CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT to "tube",

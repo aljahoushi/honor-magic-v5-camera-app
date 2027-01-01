@@ -33,10 +33,11 @@ class Saver(private val context: Context) {
 
     private fun publish(u: Uri) { store.update(u, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) }
 
-    private fun write(u: Uri, block: (java.io.OutputStream) -> Unit) {
+    private fun write(u: Uri, block: (java.io.OutputStream) -> Unit): Uri {
         try {
             (store.openOutputStream(u) ?: throw IOException("Can't write to the gallery")).use(block)
             publish(u)
+            return u
         } catch (e: Exception) { store.delete(u, null, null); throw e }
     }
 
@@ -45,7 +46,7 @@ class Saver(private val context: Context) {
     }
 
     /** The finished picture, with its HDR layer where the phone supports it, and full camera details. */
-    fun print(p: Print, s: Shot) {
+    fun print(p: Print, s: Shot): Uri {
         val u = create("DCIM", "image/jpeg", "jpg", "photo")
         try {
             val glow = p.glow
@@ -69,6 +70,7 @@ class Saver(private val context: Context) {
                 }.saveAttributes()
             }
             publish(u)
+            return u
         } catch (e: Exception) { store.delete(u, null, null); throw e }
     }
 
@@ -86,8 +88,8 @@ class Saver(private val context: Context) {
         else -> ExifInterface.ORIENTATION_NORMAL
     }
 
-    inner class Video(w: Int, h: Int, mode: Mode) {
-        private val uri = create("DCIM", "video/mp4", "mp4", mode.name.lowercase())
+    inner class Video(w: Int, h: Int, mode: Mode, sound: Boolean) {
+        val uri = create("DCIM", "video/mp4", "mp4", mode.name.lowercase())
         private var fd: ParcelFileDescriptor? = null
         @Suppress("DEPRECATION") // the replacement constructor needs API 31
         private val rec = MediaRecorder()
@@ -96,12 +98,16 @@ class Saver(private val context: Context) {
         init {
             try {
                 fd = store.openFileDescriptor(uri, "rw")
+                if (sound) rec.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
                 rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
                 rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                if (sound) {
+                    rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC); rec.setAudioEncodingBitRate(192_000); rec.setAudioSamplingRate(48_000); rec.setAudioChannels(2)
+                }
                 rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
                 rec.setVideoSize(w, h)
                 rec.setVideoFrameRate(30)
-                rec.setVideoEncodingBitRate(24_000_000)
+                rec.setVideoEncodingBitRate(w * h * 14)
                 rec.setOutputFile(fd!!.fileDescriptor)
                 rec.prepare()
                 rec.start()

@@ -10,6 +10,8 @@ How a photo is made:
 2. `Darkroom.kt` runs the `raw_*.frag` shaders: guide, align, trust (rejects anything that moved), shape, gather, resolve, finish.
 3. `Saver.kt` writes a Display P3 JPEG with an HDR layer on Android 14 or later, and optionally the merge as a 16-bit linear DNG.
 
+What a Magic V5 (MBH-N49, Android 17) reports: cameras 0 (main), 3 (ultrawide) and 4 (3.1x) each give RAW, and camera 2 combines them from 1x up. The ultrawide is therefore opened on its own. Every lens claims to have no stabiliser, so the app requests it on camera 2 regardless.
+
 - Build: `gradle testReleaseUnitTest assembleRelease` (needs the Android SDK; set `sdk.dir` in `local.properties`)
 - Signing is not in this repository. Put `unseen.jks` and a `keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) in the project root. Without them the release APK is built unsigned. An update signed with another key can't install over an existing one.
 - Lab modes are shaders in `app/src/main/assets/shaders`, wired together in `Renderer.kt`.

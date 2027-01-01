@@ -40,7 +40,8 @@ class Overlay(context: Context) : View(context) {
     var tilt: Float? = null
 
     var onSplit: (Float) -> Unit = {}
-    var onTap: () -> Unit = {}
+    /** Where on the picture, 0..1 from the top left. */
+    var onTap: (Float, Float) -> Unit = { _, _ -> }
     var onZoom: (Float) -> Unit = {}
 
     private val d = resources.displayMetrics.density
@@ -77,7 +78,15 @@ class Overlay(context: Context) : View(context) {
         return true
     }
 
-    override fun performClick(): Boolean { super.performClick(); onTap(); return true }
+    override fun performClick(): Boolean { super.performClick()
+        val x = if (downX in 1f..width - 1f) downX else width / 2f; val y = if (downY in 1f..height - 1f) downY else height / 2f
+        if (framing) { ringX = x; ringY = y; ringOn = true; removeCallbacks(ringOff); postDelayed(ringOff, 1400); invalidate() }
+        onTap(x / width, y / height)
+        return true
+    }
+
+    private var ringX = 0f; private var ringY = 0f; private var ringOn = false
+    private val ringOff = Runnable { ringOn = false; invalidate() }
 
     private val hair = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x40FFFFFF; strokeWidth = d }
     private val cover = Paint().apply { color = 0xD90B0C0E.toInt() }
@@ -112,6 +121,7 @@ class Overlay(context: Context) : View(context) {
 
     override fun onDraw(c: Canvas) {
         if (framing) drawFraming(c)
+        if (ringOn) { wave.color = SODIUM; c.drawCircle(ringX, ringY, 30 * d, wave) }
         if (compare) {
             val x = split * width
             c.drawLine(x, 0f, x, height.toFloat(), line)

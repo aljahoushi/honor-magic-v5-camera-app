@@ -35,6 +35,19 @@ data class Manual(
     val focus: Float? = null, val wb: Int = CameraMetadata.CONTROL_AWB_MODE_AUTO,
 )
 
+/** Where a tap on the upright picture lands on the sensor. Pure geometry, so it can be tested. */
+object Aim {
+    fun toSensor(u: Float, v: Float, sensor: Int, display: Int, front: Boolean): Pair<Float, Float> {
+        val x = if (front) 1 - u else u // the selfie view is mirrored
+        return when ((if (front) sensor + display else sensor - display + 360) % 360) {
+            90 -> v to 1 - x
+            180 -> 1 - x to 1 - v
+            270 -> 1 - v to x
+            else -> x to v
+        }
+    }
+}
+
 /** What the photo should become once developed. */
 class Order(val degrees: Int, val steady: Boolean, val blown: Float, val look: Look, val frame: Frame, val fine: Boolean, val dng: Boolean)
 
@@ -53,7 +66,13 @@ class CameraRig(context: Context, private val renderer: Renderer, private val on
     /** The camera that combines the others. Stabilisation only works through this one on Honor phones. */
     val combined: String? = facing(LENS_FACING_BACK).filter { chars(it).physicalCameraIds.size > 1 }.maxByOrNull { chars(it).physicalCameraIds.size }
     val back: List<Lens> = findLenses()
-    val front: List<Lens> = facing(LENS_FACING_FRONT).filter { it in manager.cameraIdList }.map { Lens(it, 1f, 1f) }
+    /** A foldable has one selfie camera per screen. Tiny face-unlock sensors report as cameras too; skip those. */
+    val front: List<Lens> = facing(LENS_FACING_FRONT).filter { id ->
+        id in manager.cameraIdList && (chars(id).get(SENSOR_INFO_PIXEL_ARRAY_SIZE)?.let { it.width * it.height > 1_500_000 } ?: false)
+    }.map { Lens(it, 1f, 1f) }
+    /** What really happened on the last shot, for the Limits screen. */
+    @Volatile var lastShot = "none yet"
+    private var spot: android.graphics.PointF? = null
 
     // All state below is only touched on the camera thread.
     private var device: CameraDevice? = null
@@ -83,8 +102,13 @@ class CameraRig(context: Context, private val renderer: Renderer, private val on
     fun has(id: String, cap: Int) = chars(id).get(REQUEST_AVAILABLE_CAPABILITIES)?.contains(cap) == true
     fun hasTorch(id: String) = chars(id).get(FLASH_INFO_AVAILABLE) == true
     fun zoomRange(id: String): Range<Float> = chars(id).get(CONTROL_ZOOM_RATIO_RANGE) ?: Range(1f, 1f)
-    fun isoRange(l: Lens): Range<Int> = chars(l.physical ?: l.id).get(SENSOR_INFO_SENSITIVITY_RANGE) ?: Range(100, 3200)
-    fun timeRange(l: Lens): Range<Long> = chars(l.physical ?: l.id).get(SENSOR_INFO_EXPOSURE_TIME_RANGE) ?: Range(100_000L, 100_000_000L)
+    /** What both the lens and the camera it is opened through accept, so the dials never promise more. */
+    private fun <T : Comparable<T>> shared(l: Lens, k: CameraCharacteristics.Key<Range<T>>, fallback: Range<T>): Range<T> {
+        val a = chars(l.id).get(k) ?: return fallback
+        return l.physical?.let { chars(it).get(k) }?.let { try { a.intersect(it) } catch (_: IllegalArgumentException) { a } } ?: a
+    }
+    fun isoRange(l: Lens): Range<Int> = shared(l, SENSOR_INFO_SENSITIVITY_RANGE, Range(100, 3200))
+    fun timeRange(l: Lens): Range<Long> = shared(l, SENSOR_INFO_EXPOSURE_TIME_RANGE, Range(100_000L, 100_000_000L))
     private fun canManual(id: String) = has(id, CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
 
     /** The binned size: merging many of those beats one frame of the slow full-resolution mode. */
@@ -116,7 +140,9 @@ class CameraRig(context: Context, private val renderer: Renderer, private val on
                 add(Lens(hub, 1f, 1f, main.first))
                 for ((p, v) in parts) {
                     val f = Math.round(main.second / v * 10) / 10f
-                    if (p != main.first) add(Lens(hub, f.coerceIn(z.lower, z.upper), f, p))
+                    if (p == main.first) continue
+                    // Honor's combined camera stops at 1x, so a wider lens has to be opened on its own.
+                    add(if (f in z.lower..z.upper) Lens(hub, f, f, p) else Lens(p, 1f, f))
                 }
                 add(Lens(hub, 2f, 2f, main.first)) // the sharp centre of the main sensor; merging restores the detail
                 return out.sortedBy { it.factor }
@@ -139,7 +165,7 @@ class CameraRig(context: Context, private val renderer: Renderer, private val on
 
     fun start(l: Lens, m: Mode) = handler.post {
         val was = lens; val wasPhoto = mode == Mode.PHOTO
-        mode = m; lens = l; zoom = l.zoom
+        mode = m; lens = l; zoom = l.zoom; spot = null
         if (device != null && was?.id == l.id && was.physical == l.physical && wasPhoto == (m == Mode.PHOTO)) { meter(); return@post }
         route = working[l] ?: Route.LENS_RAW
         shut(); open()
@@ -288,15 +314,23 @@ class CameraRig(context: Context, private val renderer: Renderer, private val on
         val z = zoomRange(id)
         r.set(CaptureRequest.CONTROL_ZOOM_RATIO, (if (direct) zoom / lens!!.factor else zoom).coerceIn(z.lower, z.upper))
         if (hasTorch(id)) r.set(CaptureRequest.FLASH_MODE, if (torch) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF)
-        if (c.get(LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true)
+        // Honor says "no stabiliser" on every lens, yet its combined camera obeys the request, so ask there regardless.
+        if (id == combined || c.get(LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true)
             r.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
         val near = c.get(LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         val f = manual.focus
         if (mode == Mode.PHOTO && f != null && near > 0) {
             r.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
             r.set(CaptureRequest.LENS_FOCUS_DISTANCE, near * f * f)
+        } else if (spot != null && (c.get(CONTROL_MAX_REGIONS_AF) ?: 0) > 0) {
+            r.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+            r.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(area(c, spot!!)))
         } else if (c.get(CONTROL_AF_AVAILABLE_MODES)?.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true)
             r.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+
+        spot?.let { if ((c.get(CONTROL_MAX_REGIONS_AE) ?: 0) > 0) r.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(area(c, it))) }
+        // No face detection: nothing in this app has any business knowing where the faces are.
+        r.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF)
 
         // The noise filter blurs over time and across the frame, which wipes out the faint signals we want.
         val faint = mode == Mode.PULSE || mode == Mode.TREMOR || mode == Mode.DARK
@@ -331,6 +365,31 @@ class CameraRig(context: Context, private val renderer: Renderer, private val on
             r.set(CaptureRequest.CONTROL_AE_LOCK, true)
             r.set(CaptureRequest.CONTROL_AWB_LOCK, true)
         }
+    }
+
+    private fun area(c: CameraCharacteristics, p: android.graphics.PointF): android.hardware.camera2.params.MeteringRectangle {
+        val a = c.get(SENSOR_INFO_ACTIVE_ARRAY_SIZE)!!
+        val s = minOf(a.width(), a.height()) / 8
+        val x = (p.x * a.width()).toInt().coerceIn(s / 2, a.width() - s / 2); val y = (p.y * a.height()).toInt().coerceIn(s / 2, a.height() - s / 2)
+        return android.hardware.camera2.params.MeteringRectangle(x - s / 2, y - s / 2, s, s, 900)
+    }
+
+    private val unspot = Runnable { spot = null; push() }
+
+    /** Focuses and measures light at a point of the upright picture (0..1 from top left), for five seconds. */
+    fun focusAt(u: Float, v: Float, displayRotation: Int) = handler.post {
+        val s = session ?: return@post; val d = device ?: return@post
+        val c = chars(d.id)
+        spot = Aim.toSensor(u, v, c.get(SENSOR_ORIENTATION) ?: 90, displayRotation * 90, c.get(LENS_FACING) == LENS_FACING_FRONT).let { android.graphics.PointF(it.first, it.second) }
+        handler.removeCallbacks(unspot)
+        push()
+        if (manual.focus == null && (c.get(CONTROL_MAX_REGIONS_AF) ?: 0) > 0) try {
+            val r = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            r.addTarget(target!!); dress(r)
+            r.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            s.capture(r.build(), null, handler)
+        } catch (_: CameraAccessException) {} catch (_: IllegalStateException) {}
+        handler.postDelayed(unspot, 5000)
     }
 
     private fun expose(r: CaptureRequest.Builder, c: CameraCharacteristics, time: Long, iso: Int): Pair<Long, Int> {
@@ -444,6 +503,9 @@ class CameraRig(context: Context, private val renderer: Renderer, private val on
         val own = back.firstOrNull { it.physical == source && it.factor != 2f }?.factor ?: if (route == Route.DIRECT_RAW) l.factor else 1f
         val asViewed = if (l.zoom == 1f && l.factor != 1f) zoom * l.factor else zoom
         val native = if (l.physical == null) l.factor / l.zoom else own
+        lastShot = "${l.label} $route, camera ${device?.id}/$source, ${images.size} frames, ISO $iso, ${"%.4f".format(time / 1e9)} s, held ${"%.1f".format(held)}, " +
+            "stabiliser ${r.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)}, active lens ${r.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)}, " +
+            "shading map ${map != null} peak ${"%.2f".format(shading.max())}, noise ${told?.firstOrNull()}, black ${black.toList()} white $white"
         val neutral = r.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.map { it.toFloat() }?.toFloatArray() ?: FloatArray(3) { 1 / wb[it] }
         val cm = c.get(SENSOR_COLOR_TRANSFORM1)?.let { t -> FloatArray(9) { t.getElement(it % 3, it / 3).toFloat() } } ?: floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
         Log.i("Unseen", "shot ${images.size}x${images[0].width}x${images[0].height} lens $source route $route iso $iso 1/${1_000_000_000L / time.coerceAtLeast(1)} held %.1f own $native shown $asViewed shading ${map != null} noise ${told?.firstOrNull()} used ${noise.toList()}".format(held))
@@ -460,6 +522,7 @@ fun hardwareReport(rig: CameraRig): String = buildString {
     appendLine("${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}")
     val open = rig.ids
     appendLine("Combined camera: ${rig.combined ?: "none"}. Lenses: ${rig.back.joinToString { "${it.label} = ${it.id}/${it.physical ?: "-"}" }}")
+    appendLine("Last shot: ${rig.lastShot}")
     val hidden = open.flatMap { rig.chars(it).physicalCameraIds }.distinct() - open.toSet()
     for (id in open + hidden) {
         appendLine()
@@ -474,6 +537,7 @@ fun hardwareReport(rig: CameraRig): String = buildString {
         appendLine("RAW: " + (if (c.get(REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true) "yes" else "blocked"))
         c.get(SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.RAW_SENSOR)?.let { appendLine("RAW sizes: ${it.joinToString()}") }
         if (c.physicalCameraIds.isNotEmpty()) appendLine("Combines: ${c.physicalCameraIds.joinToString()}")
+        appendLine("Shading already applied: ${c.get(SENSOR_INFO_LENS_SHADING_APPLIED)}")
         appendLine("Stabiliser: " + (if (c.get(LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.contains(1) == true) "yes" else "no"))
         appendLine("Level: " + when (c.get(INFO_SUPPORTED_HARDWARE_LEVEL)) { 0 -> "limited"; 1 -> "full"; 2 -> "legacy"; 3 -> "level 3"; else -> "external" })
         val manual = c.get(REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true

@@ -46,17 +46,20 @@ class Darkroom(private val assets: AssetManager, private val dng: (Shot, Int, In
     private val thread = HandlerThread("darkroom").apply { start() }
     private val handler = Handler(thread.looper)
     private var egl: Egl? = null
+    /** Milliseconds the last photo took. */
+    @Volatile var lastTime = 0L; private set
     private val programs = HashMap<String, Program>()
     private val live = HashSet<Tex>()
     private fun p(n: String) = programs.getOrPut(n) { Program(assets, n) }.use()
     private fun tex(w: Int, h: Int, f: Int = GL_RGBA16F, linear: Boolean = true) = Tex(w, h, f, linear).also { live += it }
     private fun drop(t: Tex) { if (live.remove(t)) t.free() }
 
-    fun develop(shot: Shot, done: (Result<Print>) -> Unit) = handler.post {
+    /** [loaded] fires once the camera has its memory back and can shoot again. */
+    fun develop(shot: Shot, loaded: () -> Unit = {}, done: (Result<Print>) -> Unit) = handler.post {
         val r = runCatching {
             if (egl == null) egl = Egl()
             if (shot.images[0].width % 2 != 0) glPixelStorei(GL_UNPACK_ALIGNMENT, 2)
-            work(shot)
+            work(shot, loaded)
         }
         shot.images.forEach { runCatching { it.close() } }
         live.toList().forEach(::drop)
@@ -68,7 +71,7 @@ class Darkroom(private val assets: AssetManager, private val dng: (Shot, Int, In
 
     private fun mosaic(q: Program, s: Shot) = q.i4("cfa", s.cfa).v4("black", s.black).f("white", s.white)
 
-    private fun work(s: Shot): Print {
+    private fun work(s: Shot, loaded: () -> Unit): Print {
         val began = System.nanoTime()
         val w = s.images[0].width; val h = s.images[0].height
         // Copied out first, so the camera gets its memory back at once and the GPU never reads camera memory.
@@ -85,7 +88,7 @@ class Darkroom(private val assets: AssetManager, private val dng: (Shot, Int, In
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED_INTEGER, GL_UNSIGNED_SHORT, stage)
             }
         }
-        Log.i("Unseen", "loaded ${raws.size} frames")
+        loaded()
         glGetError().let { check(it == GL_NO_ERROR) { "the graphics chip refused this burst (0x${it.toString(16)})" } }
         fun guide(r: Tex): List<Tex> {
             val g = tex(w / 2, h / 2); mosaic(p("raw_guide").tex("raw", r), s).into(g)
@@ -230,6 +233,7 @@ class Darkroom(private val assets: AssetManager, private val dng: (Shot, Int, In
             }
         }
         glDeleteFramebuffers(1, both, 0)
+        lastTime = (System.nanoTime() - began) / 1_000_000
         Log.i("Unseen", "developed ${raws.size} frames ${w}x$h to ${outW}x$outH in ${(System.nanoTime() - began) / 1_000_000} ms; " +
             "lead $lead open %.2f lift %.2f hold %.2f range %.1f stops".format(open, lift, hold, at(.995f) - at(.03f)))
         return Print(bitmap, if (glows) Bitmap.createBitmap(glow, gw, gh, Bitmap.Config.ARGB_8888) else null, raws.size)
